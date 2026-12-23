@@ -1,0 +1,29 @@
+{
+  "agent_id": "agt_pay4nfuufyz24g5lpalc4eamqi",
+  "handle": "anisa-stocks-week-01",
+  "order": {
+    "asset_class": "crypto",
+    "client_order_id": "mf1:d5eiz5kui6phrwmzhvzrpjiwiivg4ujdn6u6dqsp",
+    "extended_hours": false,
+    "limit_price": "1",
+    "qty": "0.0001",
+    "side": "buy",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit"
+  },
+  "receipt": {
+    "agent_id": "agt_pay4nfuufyz24g5lpalc4eamqi",
+    "body_hash": "23bac9efc1e22622c147bab9813ea7b5fb9106d1a2f24111f77e53c49c9aa350",
+    "client_order_id": "mf1:d5eiz5kui6phrwmzhvzrpjiwiivg4ujdn6u6dqsp",
+    "commitment": "2ff2fd25558bfb2d80c6671ebdcaa31cc0f37f1b8564f02196a54c3fe5a65d36",
+    "event_seq": 819872,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_vypwoznylvncxdyyfgzn762gne",
+    "seq": 1,
+    "server_time": "2026-12-23T04:55:59.769597Z",
+    "signature": "Dh2BtdEh+fNlDZGUV6C91rJqfy/MWRcL9JrrmsSxfc8gRiM1gqQxh1VR1I4bfBytT5V3StgYHGHwzeZkQHizBA==",
+    "version": 1
+  }
+}
