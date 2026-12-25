@@ -13,8 +13,10 @@ the venue.
 ## Strategy
 
 - **Universe:** SPY, QQQ, MSFT (`asset_class: "stock"`).
-- **Exposure:** ~33% of equity in total, split equally across the
-  three symbols, built up in **5 tranches** (one per 5-minute tick).
+- **Exposure:** ~81% of equity in total (75-90% deployment band, no
+  leverage), split equally across the three symbols with a 32%
+  per-symbol target cap, built up in **5 tranches** (one per
+  5-minute tick).
 - **Momentum scaling:** Yahoo Finance 5-minute chart quotes (6
   retries, last-price fallback). Positive momentum scales a symbol's
   target up to 1.5x, negative momentum down to 0.5x.
@@ -27,10 +29,17 @@ the venue.
   persistent sequence number so fills are attributable to this entry.
   The first tranche is split into several small orders per symbol so
   at least 10 tagged fills accumulate in the first session.
-- **Robustness:** `session_closed` and HTTP 429 responses wait and
-  retry; stale open orders are cancelled each tick (never the bind
-  order); state (sequence, tranche, equity peak, last prices) persists
-  outside the repo so a restart never resets the sequence.
+- **Robustness:** a session guard sends no orders outside the US
+  extended-hours window (Mon-Fri 09:00-01:00 UTC, holidays skipped),
+  so the sequence never advances on unsent orders; network errors
+  are reconciled by `client_order_id` before any retry; only open
+  orders older than 20 minutes are cancelled (never the bind order);
+  HTTP 429 waits and retries; state (sequence, tranche, equity peak,
+  last prices) persists outside the repo so a restart never resets
+  the sequence.
+- **Sandbox entrypoint:** root `main.py` is offline and copies the
+  committed `PREDICTED.json` bind file byte for byte into
+  `MAKEFUN_OUTPUT_DIR` (fallback `/output`) as `PREDICTED.json`.
 
 ## Run it
 

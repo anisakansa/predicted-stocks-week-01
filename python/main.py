@@ -4,10 +4,19 @@
 Strategy
 --------
 - Universe: SPY, QQQ, MSFT (asset_class "stock" on predicted.gg).
-- Target exposure ~33% of equity, split equally across the three
-  symbols, reached in 5 tranches (one tranche per 5-minute tick).
-- Momentum scaling from Yahoo Finance 5-minute chart quotes: a symbol
-  trending up gets a larger target, one trending down a smaller one.
+- Target exposure ~81% of equity (75-90% deployment band, no
+  leverage), split equally across the three symbols with a 32%-of-
+  equity per-symbol target cap, reached in 5 tranches (one tranche
+  per 5-minute tick; tranches already completed stay completed).
+- Momentum scaling from Yahoo Finance 5-minute chart quotes, clamped
+  to 0.75x..1.10x per symbol so deployment stays inside the band.
+- Session guard: no orders outside the US extended-hours window
+  (Mon-Fri 09:00-01:00 UTC, market holidays skipped); the order
+  sequence never advances for an order that was not sent.
+- Network errors while placing an order are reconciled by
+  client_order_id before any retry, so a lost response cannot
+  double-place. Open orders are only cancelled once they are stale
+  (older than 20 minutes), never fresh ones every tick.
 - De-risk: if equity falls more than 3% below its recorded peak, the
   exposure target is halved until equity recovers.
 - Flatten: starting 45 minutes before the race deadline
@@ -35,9 +44,13 @@ from datetime import datetime, timedelta, timezone
 
 BASE = "https://predicted.gg"
 SYMBOLS = ["SPY", "QQQ", "MSFT"]
-TARGET_EXPOSURE = 0.33          # fraction of equity, all symbols combined
+TARGET_EXPOSURE = 0.81          # fraction of equity, all symbols combined
 TRANCHES = 5
 PER_SYMBOL_ORDER_CAP = 0.25     # venue size cap, fraction of equity
+PER_SYMBOL_TARGET_CAP = 0.32    # max target notional per symbol / equity
+STALE_ORDER_SECONDS = 20 * 60   # only cancel open orders older than this
+# US market holidays inside the race window (UTC dates).
+MARKET_HOLIDAYS = {"2026-12-25", "2027-01-01"}
 POLL_SECONDS = 300
 DEADLINE = datetime(2026, 12, 30, 22, 13, tzinfo=timezone.utc)
 FLATTEN_AT = DEADLINE - timedelta(minutes=45)
@@ -181,6 +194,39 @@ def api_get(path: str, key: str):
             delay *= 2
 
 
+def market_open(now: datetime) -> bool:
+    """US extended-hours window: Mon-Fri 09:00-01:00 UTC.
+
+    09:00 UTC is 04:00 ET (pre-market open) and 01:00 UTC is 20:00 ET
+    (after-hours close) in winter. Weekends and known market
+    holidays are closed. Outside this window the venue rejects with
+    session_closed, so the bot must not send orders at all -- that
+    also keeps the persistent sequence from advancing on orders
+    that never reached the venue.
+    """
+    if now.strftime("%Y-%m-%d") in MARKET_HOLIDAYS:
+        return False
+    # After-midnight tail of the previous trading day (00:00-01:00 UTC
+    # belongs to the prior US session, e.g. Sat 00:30 UTC = Fri evening).
+    if now.hour < 1:
+        prev = now - timedelta(days=1)
+        return (prev.weekday() < 5
+                and prev.strftime("%Y-%m-%d") not in MARKET_HOLIDAYS)
+    return now.weekday() < 5 and now.hour >= 9
+
+
+def reconcile_order(key: str, client_order_id: str) -> dict | None:
+    """Find an order by client_order_id after a lost response."""
+    try:
+        data = api_get("/v1/orders?limit=100", key)
+    except Exception:  # noqa: BLE001 - reconciliation is best-effort
+        return None
+    for order in data.get("items", []):
+        if str(order.get("client_order_id", "")) == client_order_id:
+            return order
+    return None
+
+
 def place_order(key: str, state: dict, symbol: str, side: str,
                 qty: int, limit_price: float) -> dict | None:
     """One tagged whole-share limit order. Returns the order or None.
@@ -220,6 +266,21 @@ def place_order(key: str, state: dict, symbol: str, side: str,
                 f"rejected: {exc.code or exc.status} {exc.body[:200]}")
             return None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            # The venue may have accepted the order while the response
+            # was lost (proven in this race). Reconcile by
+            # client_order_id before deciding anything; only retry
+            # the identical body (same client_order_id, idempotent)
+            # when the order is provably absent.
+            found = reconcile_order(key, client_order_id)
+            if found is not None:
+                log(f"order {client_order_id} network error ({exc}) "
+                    f"but venue has it: {found.get('status')}")
+                return found
+            if attempt < 2:
+                log(f"order {client_order_id} network error ({exc}); "
+                    "absent at venue, retrying same client_order_id")
+                time.sleep(5)
+                continue
             log(f"order {client_order_id} network error: {exc}")
             return None
     return None
@@ -266,8 +327,13 @@ def yahoo_quote(symbol: str, state: dict) -> tuple[float, float] | None:
 
 
 def momentum_factor(momentum: float) -> float:
-    """Map momentum to a 0.5x..1.5x target scaler."""
-    return max(0.5, min(1.5, 1.0 + momentum * 8.0))
+    """Map momentum to a 0.75x..1.10x target scaler.
+
+    Narrower than a lottery tilt on purpose: with an 81% base target
+    this keeps total deployment inside the 75-90% band and limits
+    variance, which MPPM(gamma=10) punishes hard.
+    """
+    return max(0.75, min(1.10, 1.0 + momentum * 4.0))
 
 
 # ---------------------------------------------------------------- trading
@@ -283,20 +349,45 @@ def current_positions(key: str) -> dict[str, float]:
     return out
 
 
+def _order_age_seconds(order: dict, now: datetime) -> float | None:
+    for field in ("created_at", "submitted_at", "createdAt", "ts"):
+        raw = order.get(field)
+        if not raw:
+            continue
+        try:
+            stamp = datetime.fromisoformat(
+                str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return (now - stamp).total_seconds()
+    return None
+
+
 def cancel_stale_orders(key: str) -> None:
-    """Cancel our still-open orders so exposure never doubles up."""
+    """Cancel only genuinely stale open orders (>20 minutes old).
+
+    Cancelling fresh orders every 5-minute tick killed fill rate in
+    this race (32 cancelled vs 62 filled). Orders whose age cannot
+    be parsed are left alone.
+    """
     try:
         data = api_get("/v1/orders?status=open&limit=100", key)
     except Exception as exc:  # noqa: BLE001
         log(f"open-order check failed: {exc}")
         return
+    now = datetime.now(timezone.utc)
     for order in data.get("items", []):
         cid = str(order.get("client_order_id", ""))
         if not cid.startswith("mf1."):
             continue  # never touch the bind order or anything foreign
+        age = _order_age_seconds(order, now)
+        if age is None or age < STALE_ORDER_SECONDS:
+            continue
         try:
             http_json("DELETE", f"{BASE}/v1/orders/{order['id']}", key)
-            log(f"cancelled stale open order {cid}")
+            log(f"cancelled stale open order {cid} age {age:.0f}s")
         except Exception as exc:  # noqa: BLE001
             log(f"cancel {cid} failed: {exc}")
 
@@ -340,6 +431,15 @@ def tick(key: str, state: dict) -> None:
     positions = current_positions(key)
     now = datetime.now(timezone.utc)
 
+    if not market_open(now):
+        # Session guard: sending now only earns session_closed
+        # rejections and burns sequence numbers. Wait quietly.
+        log(f"equity {equity:.2f} market closed (extended-hours "
+            f"window Mon-Fri 09:00-01:00 UTC); no orders sent, "
+            f"seq stays {state['seq']}")
+        save_state(state)
+        return
+
     if now >= FLATTEN_AT:
         log(f"equity {equity:.2f} FLATTEN window (deadline {DEADLINE})")
         cancel_stale_orders(key)
@@ -380,6 +480,8 @@ def tick(key: str, state: dict) -> None:
         factor = momentum_factor(momentum)
         target_notional = (equity * TARGET_EXPOSURE / len(SYMBOLS)
                            * tranche_frac * risk_factor * factor)
+        target_notional = min(target_notional,
+                              equity * PER_SYMBOL_TARGET_CAP)
         desired = int(target_notional // price)
         held = positions.get(symbol, 0.0)
         log(f"{symbol} price {price:.2f} momentum {momentum:+.2%} "
